@@ -6,8 +6,8 @@ import json
 
 import pytest
 
-from instabox.client import InstaboxClient, InstaboxError
-from instabox.provider import InstaboxProvider, configured_snapshot
+from hermes_instabox.client import InstaboxClient, InstaboxError
+from hermes_instabox.provider import InstaboxProvider, configured_snapshot
 
 from mock_api import MockInstabox
 
@@ -32,7 +32,7 @@ def client(server):
 
 def configure(monkeypatch, **terminal):
     """Point the provider at this mock's terminal config (file sync off keeps the tests quick)."""
-    monkeypatch.setattr("instabox.provider._terminal_config",
+    monkeypatch.setattr("hermes_instabox.provider._terminal_config",
                         lambda: {"instabox_file_sync": False, **terminal})
 
 
@@ -54,8 +54,8 @@ def bake(client: InstaboxClient, task_id: str, name: str, *, template: str | Non
     env = make_env(task_id=task_id)
     try:
         assert env.execute("echo baked-in > baked.txt")["returncode"] == 0
-        return client.create_snapshot(env.machine_id, name=name,
-                                      description="test snapshot")
+        return client.snapshots.create(env.machine_id, name=name,
+                                      description="test snapshot").raw
     finally:
         env.cleanup()
 
@@ -69,14 +69,14 @@ def test_snapshot_client_roundtrip(server, client):
     assert snapshot["status"] == "ready"
     assert snapshot["name"] == "baked"
 
-    assert client.get_snapshot(snapshot["id"])["name"] == "baked"
-    assert [s["name"] for s in client.list_snapshots()] == ["baked"]
+    assert client.snapshots.get(snapshot["id"]).name == "baked"
+    assert [s.name for s in client.snapshots.list()] == ["baked"]
     # Resolution accepts the human name as well as the ID.
-    assert client.resolve_snapshot("baked")["id"] == snapshot["id"]
-    assert client.resolve_snapshot(snapshot["id"])["id"] == snapshot["id"]
+    assert client.resolve_snapshot("baked").id == snapshot["id"]
+    assert client.resolve_snapshot(snapshot["id"]).id == snapshot["id"]
 
-    client.delete_snapshot(snapshot["id"])
-    assert client.list_snapshots() == []
+    client.snapshots.delete(snapshot["id"])
+    assert client.snapshots.list() == []
 
 
 def test_machine_starts_from_configured_snapshot(server, client, monkeypatch):

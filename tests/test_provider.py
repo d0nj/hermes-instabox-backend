@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from instabox.provider import (InstaboxProvider, api_base_url, configured_auto_suspend, configured_template,
+from hermes_instabox.provider import (InstaboxProvider, api_base_url, configured_auto_suspend, configured_template,
                                configured_file_sync)
 
 
@@ -16,7 +16,7 @@ def test_identity_and_classification():
     assert provider.is_container is True
     # Disposable cloud VM: dangerous-command approvals are skipped, as for docker/modal.
     assert provider.skip_container_guards is True
-    assert provider.supports_streams is False
+    assert provider.supports_streams is True
     assert provider.default_cwd == "~"
     assert provider.cache_path_base == "~/.hermes"
     assert "INSTABOX_API_KEY" in provider.strip_env_keys
@@ -72,7 +72,7 @@ def test_bad_auto_suspend_falls_back(monkeypatch):
     ("x" * 200, True, "hermes-"),
 ])
 def test_machine_names(task, persistent, expected_prefix):
-    from instabox.environment import machine_name_for
+    from hermes_instabox.environment import machine_name_for
     name = machine_name_for(task, persistent=persistent)
     assert name.startswith(expected_prefix), name
     assert len(name) <= 63
@@ -81,7 +81,7 @@ def test_machine_names(task, persistent, expected_prefix):
 
 
 def test_ephemeral_names_are_unique():
-    from instabox.environment import machine_name_for
+    from hermes_instabox.environment import machine_name_for
     a = machine_name_for("default", persistent=False)
     b = machine_name_for("default", persistent=False)
     assert a != b

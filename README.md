@@ -1,31 +1,76 @@
-# hermes-instabox-backend
+# InstaBox terminal backend for Hermes
 
-An [InstaBox](https://instabox.sh) terminal backend for [Hermes Agent](https://hermes-agent.nousresearch.com).
-The terminal, file and code tools run inside a cloud Linux machine (Firecracker microVM, Debian 13)
-that belongs to the agent — not on the host running Hermes.
+Run Hermes terminal commands, file tools and code in a remote Linux sandbox.
+The plugin uses the [official Python SDK](https://instabox.sh/docs/reference/python-sdk)
+and the [Hermes terminal provider interface](https://hermes-agent.nousresearch.com/docs/developer-guide/terminal-environment-plugin).
+Hermes loads the provider as `instabox`. Its source package is `hermes_instabox`
+because the SDK owns the Python import `instabox`.
 
-InstaBox gives each agent a machine with 4 vCPU / 8 GiB, a 16 GiB root disk and a persistent 20 GiB
-disk at `/data` (home is `/data/home`), reachable over an HTTPS API with `exec` and file endpoints.
+## Remote execution setup
 
-## Requirements
+Use Hermes 1.0.6 or newer with the plugin loaded in process. The controller needs
+OpenSSH (`ssh` and `ssh-keygen`) for desktop and port forwarding. Use a Linux
+guest with Python 3 and Bash. For Chromium and computer use, check the
+[desktop prerequisites and local tool audit](AUDIT.md).
 
-- Hermes Agent **0.21.6+** (the terminal-environment plugin API).
-- An InstaBox account and an API key (`ibk_...`): <https://dashboard.instabox.sh/dashboard/api-keys>.
-- No Python dependencies: the API client is stdlib-only.
+Merge these settings into a dedicated profile. By default each task can create
+a sandbox and incur charges. To reuse an existing machine, set `machine` in
+your private profile before starting Hermes. Restart Hermes after changing profiles.
 
-## Install
-
-```bash
-git clone https://github.com/d0nj/hermes-instabox-backend
-ln -s "$PWD/hermes-instabox-backend/instabox" ~/.hermes/plugins/instabox   # or copy the folder
-hermes plugins enable instabox
-echo 'INSTABOX_API_KEY=ibk_...' >> ~/.hermes/.env
-hermes config set terminal.backend instabox
-hermes doctor          # shows the InstaBox rows
+```yaml
+terminal:
+  backend: instabox
+  container_persistent: true
+plugins:
+  isolation: in_process
+  entries:
+    instabox:
+      settings:
+        strict_remote: true
+        file_sync: false
+        sync_skills: false
+        isolate_tasks: true
+        reconnect_attempts: 2
+bot_desktop:
+  placement: terminal
 ```
 
-`hermes config set terminal.backend instabox` switches the whole agent over; per-run, `TERMINAL_ENV=instabox`
-does the same for one process.
+Set `workspace` to an absolute guest path to create a working directory on
+first use. An explicit terminal working
+directory takes precedence. Keep builds and caches on the guest's persistent
+disk. Enable `sync_skills` for one-way, incremental skill uploads. Full
+`file_sync` takes precedence and may also transfer credentials.
+
+Strict mode blocks covered tool calls if the task can use another backend or
+the desktop would run on the controller. It also blocks `browser_exec`,
+`video_analyze` and common document reads that can start local processing.
+Use the remote shell for conversion and extraction. Hook enforcement depends
+on the plugin loading successfully and only covers dispatched tools. It cannot
+limit unrelated plugins, gateway startup, MCP servers or other host processes.
+
+Use [durable jobs](JOBS.md) for long builds and interactive background commands.
+The [operator CLI](OPS.md) provides loopback previews, machine metrics, usage
+alerts, runtime limits and snapshots.
+
+## Install from a checkout
+
+Use the Python environment that runs Hermes. For a managed installation, make the
+dependency in `hermes_instabox/plugin.yaml` available through Hermes's dependency manager.
+For a standard virtual environment, run the following from the repository root.
+
+```bash
+python -m pip install -r requirements.txt
+mkdir -p ~/.hermes/plugins
+ln -s "$PWD/hermes_instabox" ~/.hermes/plugins/instabox
+hermes plugins enable instabox
+```
+
+If you previously linked the old `instabox/` folder, update that link to
+`hermes_instabox/`. Store `INSTABOX_API_KEY` in your profile's `.env` or export it
+in the launching shell. Get a key from the [dashboard](https://dashboard.instabox.sh/dashboard/api-keys).
+Run `hermes doctor` to check access, then set `hermes config set terminal.backend instabox`.
+For one run, use `TERMINAL_ENV=instabox hermes`.
+
 
 ## Configuration
 
@@ -40,9 +85,10 @@ does the same for one process.
 | `terminal.instabox_file_sync` | `false` | Mirror the host's `~/.hermes` (skills, cache, credential files) into the machine. |
 | `terminal.instabox_api_url` | `https://api.instabox.sh` | API endpoint (also `INSTABOX_API_URL` for tests). |
 | `terminal.container_persistent` | `true` | Reuse one machine per task and pause it when idle; `false` creates and deletes one. |
+| `terminal.instabox_guest_user` | machine default | Guest account for newly created machines. |
 
-`terminal.container_cpu` / `_memory` / `_disk` and `image=` overrides are **ignored**: InstaBox sizes
-are fixed per plan and there are no custom images.
+The backend uses the account's default machine size. Choose a template or snapshot
+for the software environment. Generic container size and image overrides are ignored.
 
 ## Starting from a snapshot
 
@@ -50,7 +96,7 @@ A snapshot is a machine's installed software plus everything under `/data` — h
 sign-ins (`gh`, git, SSH, agents). Save one, then point the backend at it:
 
 ```bash
-instabox snapshot save "${MACHINE_ID:?}" --name "${SNAPSHOT_NAME:?}"     # or "Save snapshot" in the dashboard
+instabox snapshot save "${MACHINE_ID:?}" --name "${SNAPSHOT_NAME:?}"
 hermes config set terminal.instabox_snapshot "${SNAPSHOT_NAME:?}"
 ```
 
@@ -59,13 +105,10 @@ hermes config set terminal.instabox_snapshot "${SNAPSHOT_NAME:?}"
   backend says so instead of creating a machine from it.
 - A snapshot **wins over** `terminal.instabox_template`: InstaBox takes `snapshotId` or
   `templateId`, never both.
-- It applies to **newly created** machines. An existing `hermes-<task>` machine is reused as it is —
-  delete it first (`instabox rm "${MACHINE_ID:?}"`) or use a new task id to get one built from the
-  snapshot.
+- It applies to **newly created** machines. Use a new task ID to start from a snapshot.
 - The snapshot decides the guest user; set `terminal.instabox_guest_user` only for a user that
   exists inside it.
-- Saving happens in the InstaBox CLI or dashboard, not here; snapshots count against the plan cap
-  (free 5, pro 100).
+- Save snapshots with the operator CLI or dashboard. Plan limits apply.
 
 ## Using an existing machine
 
@@ -73,8 +116,8 @@ hermes config set terminal.instabox_snapshot "${SNAPSHOT_NAME:?}"
 one — the practical mode on the free plan, where the single-machine cap is often already taken:
 
 ```bash
-instabox ls                                              # names and states
-hermes config set terminal.instabox_machine "${MACHINE_ID:?}"     # name or m_... ID
+instabox ls
+hermes config set terminal.instabox_machine "${MACHINE_ID:?}"
 ```
 
 - No machine is created, and an existing `hermes-<task>` machine is not looked up.
@@ -88,67 +131,31 @@ hermes config set terminal.instabox_machine "${MACHINE_ID:?}"     # name or m_..
 > silently remove `instabox_machine`. `plugins.entries.instabox.settings.*` survives that and is
 > read by the same code (the `terminal.*` key just wins when both are present).
 
-## Plans and limits
+## Lifecycle and limitations
 
-The backend is built around InstaBox's per-plan limits rather than assuming an unlimited account.
+A persistent task reuses its named sandbox and pauses it during cleanup.
+If creation hits the workspace quota, it may reuse another sandbox tagged
+`hermes: terminal-backend`. Tasks can then share files and processes.
+Set `isolate_tasks: true` to refuse quota adoption. A pinned machine is
+always shared within its profile. Ephemeral tasks
+use unique names, never adopt another machine and delete their own on cleanup.
 
-| | Free | Pro ($20/mo + usage) | Team ($500/mo + usage) |
-| --- | --- | --- | --- |
-| Machines | **1** | 500 (100 running) | unlimited (500 running) |
-| Snapshots | 5 | 100 | — |
-| Templates | `agent-browser` or a snapshot only | any | any |
-| Sizes (vCPU/GiB) | 4/8 | 2/4, 4/8, 8/16 | 2/4 … 32/64 |
-| Idle pause | fixed 30 min | 5–30 min, or off | 5–30 min, or off |
+The SDK handles creation, readiness, wake-up and lifecycle operations. Commands
+use `machines.exec` with a 600-second limit. Interrupts send a separate termination
+command. Larger stdin payloads are staged with `files.write`. The provider retries
+once by default after a machine-state rejection (configurable from 0 through 4)
+and never retries an ambiguous command timeout.
 
-How that shows up in the backend:
+File sync is opt-in. It can transfer credentials, skills and cache files into
+the sandbox. Only enable it on machines you trust. The provider uses Hermes's
+`FileSyncManager` and the SDK's binary file operations to transfer archives.
+Hermes uses a separate SSH stream for the browser, desktop, computer use and
+long-lived byte pipes. The plugin requests a ten-minute [SSH certificate](https://instabox.sh/docs/api-reference/connections/issue-a-short-lived-ssh-user-certificate-for-the-sandbox)
+and verifies the SSH host with the CA returned by InstaBox. The API key needs
+permission to issue connections. Temporary keys stay on the controller and are
+removed on cleanup. The plugin renews certificates for new streams. A broken
+pipe must be reopened. Live pipes do not survive a gateway restart.
 
-- **Startup is measured.** The backend logs `InstaBox: <machine> ready in Xs (attach, ready, home,
-  sync, session)` on every environment creation, so a slow first command is diagnosable.
-- **Attach or create.** `terminal.instabox_machine` uses one machine you name;
-  otherwise a task gets its own machine, reused by name. A persistent environment attaches to `hermes-<task>`
-  (task ids come from Hermes: `default` for an interactive session, one per batch prompt or
-  subagent). On the free plan, use the default `container_persistent: true` and avoid parallel
-  batch runs — each distinct task id wants its own machine.
-- **`429 quota_exceeded` is handled, not fatal.** A persistent environment adopts an existing
-  machine labelled `hermes: terminal-backend` (running first, then paused) and keeps working, with a
-  warning in the log. An ephemeral environment never adopts — it would delete a machine another
-  session is using — and instead fails with the limit and the two ways out (`instabox rm <name>`, or
-  `terminal.container_persistent: true`).
-- **Free-plan template restriction** (`403 template_not_allowed`) is reported with the fix
-  (`terminal.instabox_template agent-browser`) instead of a raw API error.
-- **Idle pause defaults to 1800s**, which is exactly what the free plan enforces anyway and a valid
-  Pro/Team value. Suspended machines keep their memory and files and are resumed on the next command.
-- **Sizes are not requested**, so a create can never hit `spec_not_allowed`; the machine gets the
-  plan's default size.
-- **Snapshots are first-class** (`terminal.instabox_snapshot`) and count against the plan cap
-  (free 5, pro 100). They are also the way a free workspace starts from anything other than
-  `agent-browser`: a `snapshotId` is allowed where a non-`agent-browser` template is not.
-- **Concurrency**: the API allows 32 in-flight requests per user across sandboxes; `exec` retries a
-  retryable `429` once. Machines run one lifecycle operation at a time, and the backend waits out
-  `operationId` instead of racing it.
-
-## How it works
-
-- `POST /v1/machines` returns an *operation*; the backend follows it with long-poll
-  `GET /v1/operations/{id}?wait=25s` until it succeeds.
-- A configured snapshot is resolved by name or ID and must be `ready`; the create then sends
-  `snapshotId` and no `templateId`.
-- Every command is one `POST /v1/machines/{id}/exec` with `bash -lc`, capped at the API's 600 s.
-  stderr is merged with `exec 2>&1` at the source so ordering survives, and the session snapshot,
-  cwd markers and file tools come from Hermes' `BaseEnvironment`.
-- `stdin` up to 1 MiB rides in the request body; larger payloads are staged as a file over
-  `PUT /v1/machines/{id}/files` and redirected.
-- Interrupting a command sends a second exec that TERMs/KILLs the recorded shell and its children;
-  the original request is abandoned either way.
-- `~/.hermes` is mirrored with Hermes' `FileSyncManager` (`upload`, `rm`, tar download), so skills,
-  cache files and credential files are present in the machine. The first command of a session
-  uploads whatever changed on the host: a typical install is ~700 files / 6 MB, the API takes one
-  file per request at ~0.6 s, so it is **off by default** — enable `instabox_file_sync` only when
-  the machine needs host skills/credentials (one `.tar.gz` upload + one extract).
-- Cleanup pauses a persistent machine (`suspend`, memory kept) or deletes an ephemeral one.
-
-Not supported: `supports_streams` is off, so Bot Desktop, `computer_use` and the browser stay on the
-host — the exec API is request/response, with no long-lived stdin/stdout channel.
 
 ## Tests
 

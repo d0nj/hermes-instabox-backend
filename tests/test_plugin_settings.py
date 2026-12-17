@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from instabox import provider as prov
+from hermes_instabox import provider as prov
 
 
 def fake_config(monkeypatch, *, terminal=None, settings=None):

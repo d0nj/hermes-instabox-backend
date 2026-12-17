@@ -1,7 +1,9 @@
 name: instabox
 label: InstaBox
 kind: backend
-version: 0.1.0
+version: 0.3.0
+python_dependencies:
+  - instabox-sdk==0.5.19
 author: Hermes contributors
 homepage: https://github.com/d0nj/hermes-instabox-backend
 description: >
@@ -10,10 +12,29 @@ description: >
   InstaBox HTTPS API. Persistent machines are paused when idle and resumed by name;
   ephemeral ones are deleted. Select it with `terminal.backend: instabox`; the API key
   comes from INSTABOX_API_KEY and the template from `terminal.instabox_template`.
-requires_hermes: ">=0.21.6"
-provides_tools: []
-provides_hooks: []
+requires_hermes: ">=1.0.6"
+provides_tools: [instabox_job]
+provides_hooks: [pre_tool_call]
 config_schema:
+  isolate_tasks:
+    type: bool
+    label: Refuse cross-task quota adoption on unpinned machines
+    default: false
+  strict_remote:
+    type: bool
+    label: Block local execution for supported tools
+    default: false
+  workspace:
+    type: str
+    label: Absolute guest workspace path
+  sync_skills:
+    type: bool
+    label: Upload skills only when full sync is off
+    default: false
+  reconnect_attempts:
+    type: int
+    label: Machine state retries (0 to 4)
+    default: 1
   api_key:
     type: secret
     env: INSTABOX_API_KEY

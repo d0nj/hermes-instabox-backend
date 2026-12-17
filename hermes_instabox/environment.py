@@ -27,7 +27,9 @@ from tools.environments.base import BaseEnvironment
 from tools.environments.base_output import _ThreadedProcessHandle
 from tools.environments.file_sync import FileSyncManager, iter_sync_files, quoted_rm_command
 
-from .client import InstaboxAPIError, InstaboxClient, InstaboxError
+from instabox import APIError, ExecResult, InstaboxError, Machine
+from .client import InstaboxClient
+from .streams import Streams
 
 logger = logging.getLogger(__name__)
 
@@ -38,8 +40,6 @@ _IDLE_REENSURE_SECONDS = 240.0
 _MAX_INLINE_STDIN = 1 << 20
 #: The API refuses ``timeoutSeconds`` above 600.
 _MAX_EXEC_TIMEOUT = 600
-#: Machine states that need a lifecycle call (or a wait) before commands can run.
-_BUSY_STATES = frozenset({"creating", "starting", "resuming", "stopping", "suspending"})
 
 
 def machine_name_for(task_id: str, *, persistent: bool) -> str:
@@ -77,57 +77,55 @@ class InstaboxEnvironment(BaseEnvironment):
     def __init__(self, *, client: InstaboxClient, machine_name: str, cwd: str, timeout: int,
                  persistent: bool = True, template: str | None = None, snapshot: str | None = None,
                  task_id: str = "default", auto_suspend: int | None = 1800,
-                 guest_user: str | None = None, file_sync: bool = True, machine: str | None = None):
+                 file_sync: bool = False, machine: str | None = None, workspace: str = "",
+                 sync_skills: bool = False, reconnect_attempts: int = 1, allow_adoption: bool = True):
         self._client = client
         self._machine_name = machine_name
         self._persistent = bool(persistent)
+        self._allow_adoption = allow_adoption
         self._template = template
         self._snapshot = snapshot
         self._task_id = task_id
         self._auto_suspend = auto_suspend
-        self._guest_user = guest_user
         self._attach_ref = machine
-        self._created = True
+        self._reconnect_attempts = reconnect_attempts
+        self._skills_only = sync_skills and not file_sync
         self._restore_state: str | None = None
         self._machine_id = ""
         self._lock = threading.RLock()
         self._closed = False
+        self._streams = None
         self._last_activity = time.monotonic()
 
-        timings: dict[str, float] = {}
-        started = time.monotonic()
-
-        def lap(name: str) -> None:
-            timings[name] = time.monotonic() - started
-
-        machine = self._attach_or_create()
-        self._machine_id = str(machine.get("id") or "")
-        lap("attach")
-        self._ensure_running()
-        lap("ready")
-
-        home = self._resolve_home()
-        start_cwd = home if cwd in ("", "/", "~") else cwd
-        super().__init__(cwd=start_cwd, timeout=timeout)
-        lap("home")
-
-        self._sync_manager = (
-            FileSyncManager(
-                get_files_fn=lambda: iter_sync_files(f"{home}/.hermes"),
+        try:
+            box = self._attach_or_create()
+            self._machine_id = box.id
+            self._machine_name = box.name
+            if not box.running:
+                self._ensure_running()
+            self._home = self._resolve_home()
+            start = self._home if cwd in ("", "/", "~") else cwd
+            if workspace:
+                if not workspace.startswith("/") or ".." in workspace.split("/"):
+                    raise InstaboxError("Choose an absolute guest workspace directory.")
+                if not self._exec_raw(f"mkdir -p -- {shlex.quote(workspace)}").ok:
+                    raise InstaboxError("Cannot create the configured InstaBox workspace.")
+                if start == self._home:
+                    start = workspace
+            super().__init__(cwd=start, timeout=timeout)
+            self._sync_manager = FileSyncManager(
+                get_files_fn=self._sync_files,
                 upload_fn=self._upload_file,
                 delete_fn=self._delete_files,
                 bulk_upload_fn=self._bulk_upload,
-                bulk_download_fn=self._download_hermes_tree)
-            if file_sync else _NullSync())
-        self._sync_manager.sync(force=True)
-        lap("sync")
-        self.init_session()
-        lap("session")
-        logger.info("InstaBox: %s ready in %.1fs (attach %.1fs, ready %.1fs, home %.1fs, "
-                    "sync %.1fs, session %.1fs)", self._machine_name, timings["session"],
-                    timings["attach"], timings["ready"] - timings["attach"],
-                    timings["home"] - timings["ready"], timings["sync"] - timings["home"],
-                    timings["session"] - timings["sync"])
+                bulk_download_fn=self._download_hermes_tree,
+            ) if file_sync or sync_skills else _NullSync()
+            self._sync_manager.sync(force=True)
+            self.init_session()
+        except BaseException:
+            # The factory cannot clean up a partially constructed environment.
+            self.cleanup()
+            raise
 
     # -- lifecycle -------------------------------------------------------------------------
     @property
@@ -138,69 +136,41 @@ class InstaboxEnvironment(BaseEnvironment):
     def machine_name(self) -> str:
         return self._machine_name
 
-    def _attach_or_create(self) -> dict:
-        """Reuse the machine of a persistent environment, else create one and wait for it.
-
-        Plans differ by machine count (free: 1, pro: 500, team: unlimited), so a create that hits
-        ``quota_exceeded`` is not fatal for a persistent environment: it adopts an existing Hermes
-        machine instead of failing the terminal tool. An ephemeral environment never adopts — it
-        would delete a machine another session is using — and explains the way out instead.
-        """
+    def _attach_or_create(self) -> Machine:
         if self._attach_ref:
-            # A machine named in config is the user's: never create, never delete, restore its state.
-            machine = self._client.get_machine(self._attach_ref)
-            if machine is None:
+            box = self._client.get_machine(self._attach_ref)
+            if box is None:
                 raise InstaboxError(
-                    f"InstaBox machine {self._attach_ref!r} not found (`instabox ls` lists your machines). "
-                    "Unset `terminal.instabox_machine` to let the backend create one.")
-            self._machine_name = str(machine.get("name") or self._attach_ref)
-            self._created = False
-            self._restore_state = str(machine.get("state") or "")
-            logger.info("InstaBox: using configured machine %s (%s)", self._machine_name, self._restore_state)
-            return machine
+                    f"InstaBox machine {self._attach_ref!r} not found. Check instabox ls "
+                    "or unset terminal.instabox_machine.")
+            self._restore_state = box.state
+            return box
+
         if self._persistent:
             existing = self._client.get_machine(self._machine_name)
             if existing:
-                logger.info("InstaBox: reusing machine %s (%s)", self._machine_name, existing.get("state"))
-                if self._snapshot:
-                    logger.info("InstaBox: terminal.instabox_snapshot applies only to new machines; "
-                                "%s already exists", self._machine_name)
                 return existing
-        if self._snapshot:
-            # By ID or by name; a missing or not-yet-ready snapshot fails here, before any create.
-            snapshot = self._client.resolve_snapshot(self._snapshot)
-            self._snapshot = str(snapshot.get("id") or self._snapshot)
-            logger.info("InstaBox: starting %s from snapshot %s (%s)", self._machine_name,
-                        snapshot.get("name"), self._snapshot)
+
+        source = self._client.resolve_snapshot(self._snapshot).id if self._snapshot else None
         try:
-            op = self._client.create_machine(
+            return self._client.machines.create(
                 name=self._machine_name,
-                # InstaBox takes snapshotId OR templateId: the snapshot already carries the software.
-                template=None if self._snapshot else self._template,
-                snapshot=self._snapshot,
-                guest_user=self._guest_user, auto_suspend=self._auto_suspend,
-                metadata={"hermes": "terminal-backend", "task": str(self._task_id)[:64]})
-        except InstaboxAPIError as exc:
+                template=None if source else self._template,
+                snapshot_id=source,
+                auto_suspend_after_seconds=self._auto_suspend,
+                metadata={"hermes": "terminal-backend", "task": str(self._task_id)[:64]},
+            )
+        except APIError as exc:
             if exc.code == "quota_exceeded":
                 return self._handle_quota(exc)
-            raise InstaboxError(self._create_hint(exc)) from exc
-        try:
-            done = self._client.run_operation(op, timeout=600)
-        except InstaboxError:
-            # A concurrent create with the same name wins the race: attach instead of failing.
-            if self._persistent:
+            if self._persistent and exc.status == 409:
+                # Another session may have created this task's machine first.
                 existing = self._client.get_machine(self._machine_name)
                 if existing:
-                    logger.info("InstaBox: machine %s appeared during create; attaching", self._machine_name)
                     return existing
-            raise
-        machine = done.get("machine") or {}
-        if not machine.get("id"):
-            machine = self._client.get_machine(str(op.get("machineId") or self._machine_name)) or machine
-        logger.info("InstaBox: created machine %s (%s)", self._machine_name, machine.get("id"))
-        return machine
+            raise InstaboxError(self._create_hint(exc)) from exc
 
-    def _create_hint(self, exc: InstaboxAPIError) -> str:
+    def _create_hint(self, exc: APIError) -> str:
         """Turn a create-time API error into something the user can act on."""
         if exc.code == "template_not_allowed":
             return (f"InstaBox refused template {self._template!r}: the free plan creates only from "
@@ -211,29 +181,18 @@ class InstaboxEnvironment(BaseEnvironment):
                     f"(`instabox workspace ls --json` lists each workspace's allowedSpecs). [{exc}]")
         return str(exc)
 
-    def _adoptable_machine(self) -> dict | None:
-        """An existing Hermes machine this environment may take over, if any."""
-        try:
-            machines = self._client.list_machines(metadata={"hermes": "terminal-backend"}, limit=50)
-        except InstaboxError as exc:
-            logger.debug("InstaBox: could not list machines while handling the quota: %s", exc)
-            return None
-        usable = [m for m in machines if m.get("state") in {"running", "suspended", "stopped"}]
-        if not usable:
-            return None
-        # A warm machine beats a paused one; otherwise the oldest Hermes machine is as good as any.
-        return sorted(usable, key=lambda m: (m.get("state") != "running", m.get("createdAt") or ""))[0]
-
-    def _handle_quota(self, exc: InstaboxAPIError) -> dict:
-        """Adopt a machine when persistent; otherwise fail with the limit and the fix."""
+    def _handle_quota(self, exc: APIError) -> Machine:
+        # Ephemeral sessions delete their machine, so they must never borrow one.
+        if self._persistent and not self._allow_adoption:
+            raise InstaboxError("InstaBox machine limit reached. Cross-task reuse is disabled.") from exc
         if self._persistent:
-            machine = self._adoptable_machine()
-            if machine:
-                logger.warning(
-                    "InstaBox: machine limit reached (quota_exceeded); adopting existing machine %s (%s) "
-                    "instead of creating %s", machine.get("name"), machine.get("id"), self._machine_name)
-                self._machine_name = str(machine.get("name") or self._machine_name)
-                return machine
+            boxes = self._client.machines.list(metadata={"hermes": "terminal-backend"})
+            candidates = (box for box in boxes if box.state in {"running", "suspended", "stopped"}
+                          and box.metadata.get("hermes") == "terminal-backend")
+            box = min(candidates, key=lambda item: (not item.running, item.created_at), default=None)
+            if box:
+                logger.warning("InstaBox machine limit reached. Reusing %s for %s", box.name, self._task_id)
+                return box
         raise InstaboxError(
             "InstaBox machine limit reached on this workspace (free: 1 machine, pro: 500 with 100 "
             "running, team: unlimited). Either delete an idle machine (`instabox ls`, "
@@ -241,64 +200,48 @@ class InstaboxEnvironment(BaseEnvironment):
             "persistent machine instead of creating one per task. "
             f"[{exc}]") from exc
 
-    def _ensure_running(self, *, timeout: float = 300.0) -> dict:
-        """Make the machine ``running`` with ``runtime.ready`` true, issuing start/resume as needed."""
-        deadline = time.monotonic() + timeout
-        delay = 0.5
-        while True:
-            machine = self._client.get_machine(self._machine_id) or {}
-            state = str(machine.get("state") or "")
-            ready = bool((machine.get("runtime") or {}).get("ready"))
-            if state == "running" and ready:
-                return machine
-            if state == "deleting":
-                raise InstaboxError(f"InstaBox machine {self._machine_id} is being deleted")
-            if state in _BUSY_STATES and machine.get("operationId"):
-                remaining = max(5.0, deadline - time.monotonic())
-                self._client.wait_operation(str(machine["operationId"]), timeout=min(remaining, 300))
-                continue
-            if state in ("stopped", "error"):
-                self._client.run_operation(self._client.machine_action(self._machine_id, "start"),
-                                           timeout=max(30.0, deadline - time.monotonic()))
-                continue
-            if state == "suspended":
-                self._client.run_operation(self._client.machine_action(self._machine_id, "resume"),
-                                           timeout=max(30.0, deadline - time.monotonic()))
-                continue
-            if time.monotonic() >= deadline:
-                raise InstaboxError(
-                    f"InstaBox machine {self._machine_id} not ready after {int(timeout)}s "
-                    f"(state={state or 'unknown'}, ready={ready})")
-            time.sleep(delay)
-            delay = min(delay * 1.5, 3.0)
+    def exec_prefix(self, *, user=None, interactive=True):
+        """Hermes streams use the machine's SSH login, as with its SSH backend."""
+        with self._lock:
+            if self._closed:
+                raise InstaboxError("InstaBox environment is closed")
+            if self._streams is None:
+                self._streams = Streams(self._client, self._machine_id)
+            return self._streams.exec_prefix()
+
+    def _ensure_running(self):
+        self._client.machines.ensure_running(self._machine_id, timeout=300)
 
     def _resolve_home(self) -> str:
         """The machine's ``$HOME`` (``/data/home``), or ``/data/home`` when the probe fails."""
         try:
-            result = self._exec_raw('printf %s "$HOME"', timeout=30)
+            result = self._exec_raw('printf "%s\\n" "$HOME"; test ! -x /usr/bin/chromium || echo /usr/bin/chromium', timeout=30)
         except Exception as exc:  # a probe failure must not fail environment creation
             logger.debug("InstaBox: could not resolve $HOME: %s", exc)
             return "/data/home"
-        home = (result.get("stdout") or "").strip()
+        home, _, chromium = result.stdout.strip().partition("\n")
+        # Hermes 1.0.6 probes only Playwright paths, even on Debian desktop images.
+        if chromium == "/usr/bin/chromium":
+            self._bd_chromium = chromium
         return home if home.startswith("/") else "/data/home"
 
     # -- command execution -----------------------------------------------------------------
-    def _exec_raw(self, cmd: str, *, timeout: int = 60, stdin: str | None = None) -> dict:
-        """One exec, waking a stopped/suspended machine once and retrying."""
-        last: Exception | None = None
-        for attempt in range(2):
+    def _exec_raw(self, cmd: str, *, timeout: int = 60, stdin: str | None = None) -> ExecResult:
+        def run():
+            return self._client.machines.exec(self._machine_id, cmd, stdin=stdin,
+                                              timeout=max(1, min(_MAX_EXEC_TIMEOUT, int(timeout))))
+        for attempt in range(self._reconnect_attempts):
             try:
-                return self._client.exec_command(self._machine_id, cmd=cmd, stdin=stdin, timeout=timeout)
-            except InstaboxAPIError as exc:
-                last = exc
-                if attempt == 0 and exc.code in {"machine_not_running", "machine_paused", "operation_conflict"}:
-                    self._ensure_running()
-                    continue
-                raise
-            except InstaboxError as exc:
-                last = exc
-                raise
-        raise last or InstaboxError("exec failed")
+                return run()
+            except APIError as exc:
+                # Only retry explicit pre-execution rejections. A transport timeout
+                # could mean the command already ran.
+                if exc.code not in {"machine_not_running", "machine_paused", "operation_conflict"}:
+                    raise
+                if attempt:
+                    time.sleep(2 ** (attempt - 1))
+                self._ensure_running()
+        return run()
 
     def _run_bash(self, cmd_string: str, *, login: bool = False, timeout: int = 120,
                   stdin_data: str | None = None):
@@ -307,13 +250,14 @@ class InstaboxEnvironment(BaseEnvironment):
         pid_file = f"/tmp/.hermes-exec-{exec_id}.pid"  # no-tmp: ok — inside the sandbox
         # ``exec 2>&1`` merges stderr at the source so line order survives; the API returns both
         # streams separately and only stdout reaches the process handle.
-        script = f"exec 2>&1\necho $$ > {pid_file} 2>/dev/null\n{cmd_string}"
+        script = (f"exec 2>&1\necho $$ > {pid_file} 2>/dev/null\n"
+                  f"trap 'rm -f {pid_file}' EXIT\n{cmd_string}")
 
         stdin_payload: str | None = stdin_data or None
         if stdin_payload:
             if len(stdin_payload.encode("utf-8", "surrogateescape")) > _MAX_INLINE_STDIN:
                 staged = self._staged_stdin_path()
-                self._client.put_file(self._machine_id, staged,
+                self._client.files.write(self._machine_id, staged,
                                       stdin_payload.encode("utf-8", "surrogateescape"), mode="0600")
                 script = self._redirect_stdin_from_file(script, staged)
                 stdin_payload = None
@@ -323,17 +267,13 @@ class InstaboxEnvironment(BaseEnvironment):
                 result = self._exec_raw(script, timeout=timeout, stdin=stdin_payload)
             except Exception as exc:
                 return (f"instabox: {exc}", 1)
-            out = result.get("stdout") or ""
-            err = (result.get("stderr") or "").strip()
+            out = result.stdout
+            err = result.stderr.strip()
             if err:
                 out = f"{out}\n{err}" if out else err
-            if result.get("truncated"):
+            if result.truncated:
                 out += "\n[instabox: output truncated by the API]"
-            code = result.get("exitCode")
-            try:
-                return (out, int(code if code is not None else 0))
-            except (TypeError, ValueError):
-                return (out, 0)
+            return out, 124 if result.timed_out else result.exit_code
 
         def cancel() -> None:
             # Best effort: the request above is abandoned regardless; this stops the work.
@@ -343,7 +283,7 @@ class InstaboxEnvironment(BaseEnvironment):
                     f"rm -f {pid_file}; exit 0")
             try:
                 with self._lock:
-                    self._client.exec_command(self._machine_id, cmd=kill, timeout=15, retries=0)
+                    self._client.machines.exec(self._machine_id, kill, timeout=15)
             except Exception:
                 logger.debug("InstaBox: cancel of %s failed", self._machine_id, exc_info=True)
 
@@ -356,10 +296,16 @@ class InstaboxEnvironment(BaseEnvironment):
         self._last_activity = time.monotonic()
 
     # -- file sync transport ---------------------------------------------------------------
+    def _sync_files(self):
+        files = iter_sync_files(f"{self._home}/.hermes")
+        if self._skills_only:
+            return [entry for entry in files if entry.skill_path is not None]
+        return files
+
     def _upload_file(self, host_path: str, remote_path: str) -> None:
         # ``parents=true`` creates missing directories server-side: one request per file, not two.
         with open(host_path, "rb") as handle:
-            self._client.put_file(self._machine_id, remote_path, handle.read(), parents=True)
+            self._client.files.write(self._machine_id, remote_path, handle.read(), parents=True)
 
     def _bulk_upload(self, files: list[tuple[str, str]]) -> None:
         """Ship a whole sync cycle as one ``.tar.gz``: 1 upload + 1 extract, not 2 round trips per file.
@@ -387,9 +333,11 @@ class InstaboxEnvironment(BaseEnvironment):
             return
         blob = buffer.getvalue()
         remote_archive = f"/tmp/.hermes-sync-{uuid.uuid4().hex[:12]}.tar.gz"  # no-tmp: ok — sandbox path
-        self._client.put_file(self._machine_id, remote_archive, blob, mode="0600", parents=True)
+        self._client.files.write(self._machine_id, remote_archive, blob, mode="0600", parents=True)
         quoted = shlex.quote(remote_archive)
-        self._exec_raw(f"tar -xzf {quoted} -C / && rm -f {quoted}", timeout=180)
+        result = self._exec_raw(f"tar -xzf {quoted} -C / && rm -f {quoted}", timeout=180)
+        if not result.ok:
+            raise InstaboxError(f"InstaBox archive extraction failed (exit {result.exit_code})")
         logger.info("InstaBox: synced %d file(s) as %.1f MiB in %.1fs (one upload, one extract%s)",
                     len(files) - skipped, len(blob) / (1024 * 1024), time.monotonic() - started,
                     f", {skipped} skipped" if skipped else "")
@@ -400,14 +348,14 @@ class InstaboxEnvironment(BaseEnvironment):
 
     def _download_hermes_tree(self, dest: Path) -> None:
         """Tar the machine's ``~/.hermes`` and pull it over ``files/content``."""
-        home = self.cwd if self.cwd.startswith("/") else "/data/home"
+        home = self._home
         base = f"{home}/.hermes"
         rel = base.lstrip("/")
-        remote_tar = f"/tmp/.hermes-sync.{os.getpid()}.tar"  # no-tmp: ok — remote sandbox path
+        remote_tar = f"/tmp/.hermes-sync.{uuid.uuid4().hex}.tar"
         self._exec_raw(f"tar cf {shlex.quote(remote_tar)} --exclude='*.sock' -C / {shlex.quote(rel)} "
                        f"2>/dev/null || true", timeout=120)
         try:
-            data = self._client.get_file_bytes(self._machine_id, remote_tar, timeout=180)
+            data = self._client.files.read_bytes(self._machine_id, remote_tar, timeout=180)
             Path(dest).write_bytes(data)
         finally:
             with contextlib.suppress(Exception):
@@ -422,34 +370,34 @@ class InstaboxEnvironment(BaseEnvironment):
         with lock:
             if self._closed:
                 return
+            if self._streams:
+                try:
+                    self.stop_all_processes()
+                except Exception:
+                    logger.warning("Unable to stop all InstaBox streams", exc_info=True)
+                finally:
+                    self._streams.close()
             self._closed = True
             sync = getattr(self, "_sync_manager", None)
-            if sync is not None:
+            if sync is not None and not self._skills_only:
                 try:
                     sync.sync_back()
                 except Exception as exc:
                     logger.warning("InstaBox: sync_back failed: %s", exc)
             if not self._machine_id:
+                self._client.close()
                 return
             try:
-                if not self._created:
-                    # Put a machine we only borrowed back the way we found it.
-                    action = {"suspended": "suspend", "stopped": "stop"}.get(self._restore_state or "")
-                    current = (self._client.get_machine(self._machine_id) or {}).get("state")
-                    if action and current == "running":
-                        self._client.run_operation(
-                            self._client.machine_action(self._machine_id, action), timeout=180)
-                    logger.info("InstaBox: left configured machine %s as it was (%s)",
-                                self._machine_id, self._restore_state)
+                machines = self._client.machines
+                if self._attach_ref:
+                    if self._restore_state in {"stopped", "suspended"} and machines.get(self._machine_id).state == "running":
+                        restore = machines.stop if self._restore_state == "stopped" else machines.pause
+                        restore(self._machine_id, timeout=180)
                 elif self._persistent:
-                    self._client.run_operation(
-                        self._client.machine_action(self._machine_id, "suspend"), timeout=180)
-                    logger.info("InstaBox: suspended machine %s (files kept)", self._machine_id)
+                    machines.pause(self._machine_id, timeout=180)
                 else:
-                    self._client.run_operation(self._client.delete_machine(self._machine_id), timeout=180)
-                    logger.info("InstaBox: deleted machine %s", self._machine_id)
+                    machines.delete(self._machine_id, timeout=180)
             except InstaboxError as exc:
-                # Already gone, already paused, or a 409 from a concurrent lifecycle change.
-                logger.warning("InstaBox: cleanup of %s failed: %s", self._machine_id, exc)
-            except Exception as exc:
-                logger.warning("InstaBox: cleanup of %s failed: %s", self._machine_id, exc)
+                logger.warning("InstaBox cleanup of %s failed: %s", self._machine_id, exc)
+            finally:
+                self._client.close()

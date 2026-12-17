@@ -15,6 +15,8 @@ import logging
 from pathlib import Path
 
 from .provider import InstaboxProvider
+from .jobs import register_jobs
+from .guard import guard
 
 logger = logging.getLogger(__name__)
 
@@ -34,3 +36,5 @@ def register(ctx) -> None:
         logger.info("instabox: this Hermes core ships an InstaBox backend built in; the plugin stays inactive")
         return
     ctx.register_terminal_environment_provider(InstaboxProvider())
+    register_jobs(ctx)
+    ctx.register_hook("pre_tool_call", guard)

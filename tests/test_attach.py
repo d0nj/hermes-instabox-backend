@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 
-from instabox.client import InstaboxClient, InstaboxError
-from instabox.provider import InstaboxProvider
+from hermes_instabox.client import InstaboxClient, InstaboxError
+from hermes_instabox.provider import InstaboxProvider
 
 from mock_api import MockInstabox
 
@@ -29,7 +29,7 @@ def client(server):
 
 
 def configure(monkeypatch, **terminal):
-    monkeypatch.setattr("instabox.provider._terminal_config",
+    monkeypatch.setattr("hermes_instabox.provider._terminal_config",
                         lambda: {"instabox_file_sync": False, **terminal})
 
 
@@ -40,11 +40,10 @@ def make_env(*, task_id="default"):
 
 
 def existing_machine(client, name="mine", *, state="running"):
-    op = client.create_machine(name=name, template="agent-browser")
-    machine = client.run_operation(op)["machine"]
+    machine = client.machines.create(name=name, template="agent-browser")
     if state != "running":
-        client.run_operation(client.machine_action(machine["id"], "suspend"))
-    return machine["id"]
+        client.machines.pause(machine.id)
+    return machine.id
 
 
 def create_requests(server):
@@ -78,6 +77,20 @@ def test_attach_by_id_and_restore_suspended(server, client, monkeypatch):
     finally:
         env.cleanup()
     assert server.machines[machine_id]["state"] == "suspended"
+
+
+def test_doctor_leaves_stopped_machine_alone_and_cleanup_restores_it(server, client, monkeypatch):
+    machine_id = existing_machine(client)
+    client.machines.stop(machine_id)
+    configure(monkeypatch, instabox_machine=machine_id, instabox_snapshot="ignored")
+    assert all(ok for ok, *_ in InstaboxProvider().doctor_checks())
+    assert client.machines.get(machine_id).state == "stopped"
+    env = make_env()
+    try:
+        assert env.execute("true")["returncode"] == 0
+    finally:
+        env.cleanup()
+    assert client.machines.get(machine_id).state == "stopped"
 
 
 def test_attach_missing_machine_is_actionable(server, monkeypatch):

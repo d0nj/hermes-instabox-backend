@@ -4,21 +4,21 @@ from __future__ import annotations
 
 import logging
 import os
-import time
 from typing import Any, Optional
 
 from agent.terminal_env_provider import TerminalEnvironmentProvider
 
-from .client import DEFAULT_BASE_URL, InstaboxClient, InstaboxError
+from instabox import DEFAULT_BASE_URL, InstaboxError
+from .client import InstaboxClient
 from .environment import InstaboxEnvironment, machine_name_for
 
 logger = logging.getLogger(__name__)
 
 _KEY_URL = "https://dashboard.instabox.sh/dashboard/api-keys"
-_DOCS_URL = "https://instabox.sh/docs/start.md"
+_DOCS_URL = "https://instabox.sh/docs/reference/python-sdk"
 #: The template InstaBox creates from on every plan (the free plan allows only this one).
 DEFAULT_TEMPLATE = "agent-browser"
-#: Idle minutes before the machine pauses itself; 0 turns it off on paid plans.
+# Idle time in seconds.
 DEFAULT_AUTO_SUSPEND = 1800
 
 
@@ -81,6 +81,14 @@ def configured_guest_user() -> Optional[str]:
     return _setting("guest_user") or None
 
 
+def option(name, default):
+    return _terminal_config().get(f"instabox_{name}", _plugin_settings().get(name, default))
+
+
+def enabled(name):
+    return str(option(name, False)).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def configured_snapshot() -> Optional[str]:
     """Snapshot ID or name to start machines from, instead of a template."""
     return _setting("snapshot", "TERMINAL_INSTABOX_SNAPSHOT") or None
@@ -103,12 +111,7 @@ def configured_file_sync() -> bool:
     round trip (~0.6 s each), so the first command would otherwise wait minutes. Turn it on when
     the machine really needs host skills/credentials.
     """
-    raw = _terminal_config().get("instabox_file_sync", _plugin_settings().get("file_sync"))
-    if raw is None:
-        return False
-    if isinstance(raw, str):
-        return raw.strip().lower() not in {"0", "false", "no", "off"}
-    return bool(raw)
+    return enabled("file_sync")
 
 
 class InstaboxProvider(TerminalEnvironmentProvider):
@@ -118,9 +121,8 @@ class InstaboxProvider(TerminalEnvironmentProvider):
     # cwds get sanitized, and the disposable VM skips dangerous-command approval prompts.
     is_remote = True
     is_container = True
-    # The screen, computer_use and the browser stay on the host: exec is a request/response API
-    # with no long-lived stdin/stdout channel to hand them.
-    supports_streams = False
+    # Hermes needs a bidirectional process stream for remote desktop tools.
+    supports_streams = True
 
     @property
     def name(self) -> str:
@@ -202,25 +204,25 @@ class InstaboxProvider(TerminalEnvironmentProvider):
         rows = [(bool(key), "InstaBox API key", "(set)" if key else f"(missing — {_KEY_URL})")]
         if not key:
             return rows
-        client = InstaboxClient(key, base_url=api_base_url(), timeout=5)
-        started = time.monotonic()
+        endpoint = api_base_url()
+        target = configured_machine()
+        snapshot = None if target else configured_snapshot()
+        check = "InstaBox API"
         try:
-            machines = client.list_machines(limit=1)
+            with InstaboxClient(key, base_url=endpoint, timeout=5) as client:
+                if target:
+                    check = "InstaBox machine"
+                    machine = client.machines.get(target)
+                    rows.append((True, check, f"({machine.name} · {machine.state})"))
+                else:
+                    client.machines.list_page(limit=1)
+                    rows.append((True, check, f"({endpoint} reachable)"))
+                    if snapshot:
+                        check = "InstaBox snapshot"
+                        client.resolve_snapshot(snapshot)
+                        rows.append((True, check, f"({snapshot} · ready)"))
         except InstaboxError as exc:
-            rows.append((False, "InstaBox API", f"({exc})"))
-        else:
-            rows.append((True, "InstaBox API",
-                         f"({api_base_url()} reachable in {int((time.monotonic() - started) * 1000)}ms, "
-                         f"{len(machines)} machine(s) on this page)"))
-        wanted = configured_snapshot()
-        if wanted:
-            try:
-                snapshot = client.resolve_snapshot(wanted)
-            except InstaboxError as exc:
-                rows.append((False, "InstaBox snapshot", f"({exc})"))
-            else:
-                rows.append((True, "InstaBox snapshot",
-                             f"({snapshot.get('name')} · {snapshot.get('id')} · ready)"))
+            rows.append((False, check, f"({exc})"))
         return rows
 
     def get_setup_schema(self) -> dict[str, Any]:
@@ -235,24 +237,29 @@ class InstaboxProvider(TerminalEnvironmentProvider):
     def create_environment(self, *, cwd: str, timeout: int, task_id: str = "default",
                            image: Optional[str] = None, container_config: Optional[dict[str, Any]] = None,
                            **kwargs: Any) -> InstaboxEnvironment:
-        cc = container_config or {}
-        whole = "" if image is None else str(image)
-        if whole:
-            # Batch runs register a per-prompt image; InstaBox has no custom images, so an explicit
-            # value is ignored. Use a snapshot (terminal.instabox_snapshot) for a custom machine.
-            logger.debug("InstaBox: ignoring image override %r (use terminal.instabox_snapshot instead)", whole)
-        client = InstaboxClient(api_key(), base_url=api_base_url(), timeout=60)
-        snapshot = configured_snapshot()
-        # InstaBox takes a snapshot OR a template, never both: a configured snapshot wins.
-        template = None if snapshot else configured_template()
-        if snapshot and configured_template() != DEFAULT_TEMPLATE:
-            logger.info("InstaBox: terminal.instabox_snapshot=%s is set; ignoring terminal.instabox_template=%s",
-                        snapshot, configured_template())
+        persistent = bool((container_config or {}).get("container_persistent", True))
+        machine = configured_machine()
+        snapshot = None if machine else configured_snapshot()
+        key = api_key()
+        if not key:
+            raise InstaboxError("Set INSTABOX_API_KEY in the Hermes profile or environment.")
+        attempts = int(option("reconnect_attempts", 1))
+        if not 0 <= attempts <= 4:
+            raise InstaboxError("reconnect_attempts must be between 0 and 4")
         return InstaboxEnvironment(
-            client=client,
-            machine_name=machine_name_for(task_id, persistent=bool(cc.get("container_persistent", True))),
-            cwd=cwd, timeout=timeout, persistent=bool(cc.get("container_persistent", True)),
-            template=template, snapshot=snapshot, task_id=task_id,
-            machine=configured_machine(),
-            auto_suspend=configured_auto_suspend(), guest_user=configured_guest_user(),
-            file_sync=configured_file_sync())
+            client=InstaboxClient(key, base_url=api_base_url(), guest_user=configured_guest_user()),
+            machine_name=machine_name_for(task_id, persistent=persistent),
+            machine=machine,
+            persistent=persistent,
+            snapshot=snapshot,
+            template=None if machine or snapshot else configured_template(),
+            task_id=task_id,
+            cwd=cwd,
+            timeout=timeout,
+            auto_suspend=configured_auto_suspend(),
+            file_sync=configured_file_sync(),
+            sync_skills=enabled("sync_skills"),
+            workspace=_setting("workspace"),
+            reconnect_attempts=attempts,
+            allow_adoption=not enabled("isolate_tasks"),
+        )
